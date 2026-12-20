@@ -142,6 +142,13 @@ sudo env HOME=/home/orangepi \
 之后打的 `Network Layer Information Table`，把结果写进一个**纯文本报表**
 `ops_report.txt`：
 
+> **librknnrt 2.5.0 兼容**：runtime 2.5.0 的层表构建对堆布局敏感，若目标在
+> `rknn_init` 前已分配过较多内存（常见如先解码输入图片），逐层模式可能触发
+> runtime 内部崩溃。gdb 断在 `librknnrt.so+0x37c8c0`（由 `rknn_run` 调用的
+> 层表 / `OutputOperator` 名称路径）。`--op-time` 会在子进程环境中合并设置
+> `GLIBC_TUNABLES=...:glibc.malloc.tcache_count=0` 来规避；如确需保留 tcache，
+> 运行前设 `RKPERF_OP_TIME_KEEP_TCACHE=1`。
+
 ```
 # rkperf --op-time 逐层算子耗时
 # 数据来源：librknnrt 在 RKNN_LOG_LEVEL=4 时打印的 Network Layer Information Table（每个 rknn_run 一张）

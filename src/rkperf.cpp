@@ -18,6 +18,7 @@
 //   开了 --op-time 还有：ops.csv  ops_summary.csv
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -37,7 +38,8 @@ void usage(const char *prog)
             "usage: %s [--op-time] <program> [args...]\n\n"
             "  --op-time   打开 RKNN_LOG_LEVEL=4，采集每个 rknn 算子的耗时\n"
             "              （ops_report.txt 报表 + ops_report_folded.txt 火焰图数据；\n"
-            "               会让提交粒度变细、run 时间 +8~11%%）\n"
+            "               会让提交粒度变细、run 时间 +8~11%%；\n"
+            "               子进程会关闭 glibc tcache 以规避 runtime 2.5.0 崩溃）\n"
             "  -h, --help  显示这段帮助\n\n"
             "例: %s --op-time ./infer_demo model.rknn input.jpg\n",
             prog, prog);
@@ -108,6 +110,10 @@ int main(int argc, char **argv)
             rklog::info("op-time: on -> " + opt.op_report);
             rklog::info("op-time: RKNN_LOG_LEVEL=4（若原值更低），提交粒度会变细，"
                         "run 时间预计 +8~11%");
+            const char *keep = getenv("RKPERF_OP_TIME_KEEP_TCACHE");
+            if (!keep || atoi(keep) == 0)
+                rklog::info("op-time: 子进程禁用 glibc tcache"
+                            "（librknnrt 2.5.0 层表路径崩溃 workaround）");
         } else {
             rklog::warn("op-time: 初始化失败，退回普通采集");
             opt.op_time = false;

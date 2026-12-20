@@ -32,7 +32,7 @@
 
 namespace {
 
-const char *kVersion = "0.2.0";
+const char *kVersion = "0.2.1";
 const size_t kMaxDurSamples = 4000000;   // 约 32 MB，够一分钟高频率采集
 
 // ---------------- 小工具 ----------------

@@ -55,6 +55,47 @@ using rkutil::mono_seconds;
 constexpr const char *kSymName = "rknn_run";
 constexpr int kPerfPages = 64;
 
+/*
+ * librknnrt 2.5.0 workaround.
+ *
+ * In 2.5.0 the per-layer/perf table builder can read a bad operator/name
+ * index and segfault inside rknn_run (gdb: librknnrt.so+0x37c8c0, called from
+ * rknn_run).  It reproduces when the target has done heap allocations before
+ * rknn_init (for example decoding the input image first), and is sensitive to
+ * glibc tcache reuse.  Table generation only happens with --op-time, so keep
+ * the workaround scoped to the child process and only for that mode.
+ * Merge with any user GLIBC_TUNABLES instead of overwriting it.
+ */
+void disable_child_tcache()
+{
+    const char *keep = getenv("RKPERF_OP_TIME_KEEP_TCACHE");
+    if (keep && atoi(keep) != 0) return;
+
+    static const char kKey[] = "glibc.malloc.tcache_count=";
+    static const char kOff[] = "glibc.malloc.tcache_count=0";
+    const char *old = getenv("GLIBC_TUNABLES");
+    std::string merged;
+    if (old && *old) {
+        std::string cur(old);
+        size_t pos = 0;
+        while (pos <= cur.size()) {
+            size_t end = cur.find(':', pos);
+            std::string item = cur.substr(pos, end == std::string::npos
+                                                     ? std::string::npos
+                                                     : end - pos);
+            if (!item.empty() && item.compare(0, sizeof(kKey) - 1, kKey) != 0) {
+                if (!merged.empty()) merged.push_back(':');
+                merged += item;
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+    if (!merged.empty()) merged.push_back(':');
+    merged += kOff;
+    setenv("GLIBC_TUNABLES", merged.c_str(), 1);
+}
+
 /* 一个待挂载的目标库 */
 struct probe_target {
     std::string path;
@@ -306,6 +347,7 @@ int do_trace(char **child_argv, rkrun::outcome *out, const rktrace::options &opt
             const char *lv = getenv("RKNN_LOG_LEVEL");
             if (!lv || atoi(lv) < 4)
                 setenv("RKNN_LOG_LEVEL", "4", 1);
+            disable_child_tcache();
             int w = rkoplog::child_fd();
             if (w >= 0) {
                 dup2(w, STDOUT_FILENO);
