@@ -1,20 +1,27 @@
-// rkoplog.cpp —— 从 librknnrt 的 verbose 日志里抠出逐层算子耗时
+// rkoplog.cpp —— 从 librknnrt 的 verbose 日志里解析模型内存、算力与逐层算子耗时
 //
-// 数据源（RKNN_LOG_LEVEL=4 时由 runtime 打到 stdout）：
+// 数据源（默认 RKNN_LOG_LEVEL>=3，--op-time 时 >=4，runtime 打到 stdout）：
 //
-//   ---------------------------------------------------------------------------
-//                                    Network Layer Information Table
-//   ---------------------------------------------------------------------------
-//   ID   OpType   DataType Target InputShape  OutputShape  Cycles(DDR/NPU/Total)  Time(us)  MacUsage(%)  WorkLoad(0/1/2)  RW(KB)  FullName
-//   ---------------------------------------------------------------------------
-//   1    InputOperator  UINT8  CPU  \  (1,3,640,640)  0/0/0  7  ...  InputOperator:images
-//   2    ConvExSwish    INT8   NPU  ...                1929  ...  Conv:/model.0/conv/Conv
+//   1) 初始化阶段的显存/内存日志：
+//      D RKNN: [...] allocated memory, name: weight, ... size: ..., aligned size: ..., handle: ...
+//      D RKNN: [...] Total Internal Memory Size: 6431.25KB
+//      D RKNN: [...] Total Weight Memory Size: 3781.62KB
+//      -> 权重/内部/其他/总内存（口径与 rknn.eval_memory 一致）
+//
+//   2) level>=3 的静态表：
+//      Feature Tensor Information Table（特征张量形状）
+//      Const Tensor Information Table（权重形状）
+//      -> 由卷积权重形状 × 输出特征空间尺寸算 MACs / 2×MAC 算力
+//
+//   3) level>=4 的每帧层表（--op-time）：
+//      Network Layer Information Table
+//      -> ops_report.txt 逐层算子耗时 + 火焰图数据，并用层表精确统计算力
 //
 // 每个 rknn_run 打一张表，所以表的序号就是帧号（多线程时按表到达顺序排）。
 //
-// 产出只有一个纯文本报表 ops_report.txt：
-//   每帧一张层表（和官方 eval_perf 同样的列）+ 该帧合计，
-//   末尾一张跨帧聚合的 Operator Time Consuming Ranking。
+// 产出：
+//   默认模式：解析模型内存/算力，写进 rkperf.log 与 summary/
+//   --op-time：额外产出 ops_report.txt（每帧层表+聚合排行）与 ops_report_folded.txt
 
 #include "rkoplog.h"
 
@@ -49,9 +56,13 @@ FILE *g_folded = nullptr;         // ops_folded.txt（火焰图 collapsed stacks
 std::string g_report_path;
 std::string g_folded_path;
 std::thread g_reader;
+bool g_configured = false;        // setup() 是否成功接管过日志
+bool g_op_time = false;           // 是否 --op-time（需要写逐层报表）
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_eof{false};
 std::atomic<long> g_frames{0};
+
+rkmodel::info g_model;
 
 struct row {
     int         id = 0;
@@ -88,6 +99,11 @@ std::vector<frame_agg>        g_frame_sums;
 double mono_ns()
 {
     return rkutil::mono_seconds() * 1e9;
+}
+
+bool starts_with(const std::string &s, const char *p)
+{
+    return s.compare(0, strlen(p), p) == 0;
 }
 
 bool is_sep_line(const std::string &s)
@@ -128,6 +144,507 @@ bool is_uint(const std::string &s)
         if (!isdigit((unsigned char)c)) return false;
     return true;
 }
+
+// 从 "key: value, ..." 中抠出 value（到下一个逗号）
+bool field_after(const std::string &s, const char *key, std::string &out)
+{
+    size_t p = s.find(key);
+    if (p == std::string::npos) return false;
+    p += strlen(key);
+    size_t e = s.find(',', p);
+    out = trim(s.substr(p, e == std::string::npos ? std::string::npos : e - p));
+    return true;
+}
+
+bool field_u64(const std::string &s, const char *key, unsigned long long &out)
+{
+    std::string v;
+    if (!field_after(s, key, v) || v.empty()) return false;
+    char *end = nullptr;
+    errno = 0;
+    unsigned long long x = strtoull(v.c_str(), &end, 0);
+    if (end == v.c_str() || errno != 0) return false;
+    out = x;
+    return true;
+}
+
+// ---------------- 模型内存解析 ----------------
+
+struct alloc_blk {
+    std::string name;
+    unsigned long long size = 0;
+};
+
+std::map<std::string, alloc_blk> g_live;
+std::map<std::string, uint64_t> g_live_by_name;
+std::map<std::string, uint64_t> g_peak_by_name;
+uint64_t g_live_bytes = 0;
+uint64_t g_peak_bytes = 0;
+double g_weight_kb = 0.0;
+double g_internal_kb = 0.0;
+
+void note_alloc(bool alloc, const std::string &line)
+{
+    std::string name;
+    if (!field_after(line, "name: ", name) || name.empty()) name = "unknown";
+    unsigned long long aligned = 0;
+    if (!field_u64(line, ", aligned size: ", aligned)) {
+        if (!field_u64(line, ", size: ", aligned)) return;
+    }
+
+    std::string key;
+    unsigned long long h = 0;
+    if (field_u64(line, ", handle: ", h)) {
+        key = "h:" + std::to_string(h);
+    } else {
+        std::string v;
+        if (field_after(line, ", virt addr: ", v)) key = "v:" + v;
+        else if (field_u64(line, ", fd: ", h)) key = "f:" + std::to_string(h);
+        else key = "n:" + name;
+    }
+
+    auto it = g_live.find(key);
+    if (it != g_live.end()) {
+        g_live_bytes -= it->second.size;
+        auto nit = g_live_by_name.find(it->second.name);
+        if (nit != g_live_by_name.end()) {
+            if (nit->second > it->second.size) nit->second -= it->second.size;
+            else { g_live_by_name.erase(nit); }
+        }
+    }
+    if (alloc) {
+        g_live[key] = alloc_blk{name, aligned};
+        g_live_bytes += aligned;
+        g_live_by_name[name] += aligned;
+        if (g_live_bytes > g_peak_bytes) {
+            g_peak_bytes = g_live_bytes;
+            g_peak_by_name = g_live_by_name;
+        }
+    } else {
+        if (it != g_live.end()) g_live.erase(it);
+    }
+}
+
+void note_total_kb(const std::string &line, const char *key, double &acc)
+{
+    size_t p = line.find(key);
+    if (p == std::string::npos) return;
+    p += strlen(key);
+    while (p < line.size() && isspace((unsigned char)line[p])) p++;
+    char *end = nullptr;
+    double v = strtod(line.c_str() + p, &end);
+    if (end != line.c_str() + p && v > 0)
+        acc += v;
+}
+
+// ---------------- 静态表（特征张量 / 常量张量） ----------------
+
+struct feat_t {
+    int id = 0;
+    std::string user;
+    std::string tensor;
+    std::vector<long long> shape;
+};
+
+struct const_t {
+    int id = 0;
+    std::string user;
+    std::string tensor;
+    std::string dtype;
+    std::vector<long long> shape;
+};
+
+std::vector<feat_t> g_feats;
+std::vector<const_t> g_consts;
+
+bool parse_shape_token(const std::string &s, std::vector<long long> &out)
+{
+    size_t l = s.find('(');
+    if (l == std::string::npos) return false;
+    size_t r = s.find(')', l);
+    if (r == std::string::npos) return false;
+    std::string inner = trim(s.substr(l + 1, r - l - 1));
+    out.clear();
+    if (inner.empty()) return false;
+
+    size_t b = 0;
+    for (;;) {
+        size_t e = inner.find(',', b);
+        std::string t = trim(inner.substr(b, e == std::string::npos ? std::string::npos : e - b));
+        if (t.empty()) return false;
+        char *end = nullptr;
+        errno = 0;
+        long long v = strtoll(t.c_str(), &end, 10);
+        if (end == t.c_str() || errno != 0) return false;
+        out.push_back(v);
+        if (e == std::string::npos) break;
+        b = e + 1;
+    }
+    return true;
+}
+
+bool parse_feat_row(const std::string &line, feat_t &f)
+{
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && isspace((unsigned char)line[i])) i++;
+        if (i >= line.size()) break;
+        size_t b = i;
+        while (i < line.size() && !isspace((unsigned char)line[i])) i++;
+        toks.push_back(line.substr(b, i - b));
+    }
+    if (toks.size() < 7 || !is_uint(toks[0])) return false;
+
+    // ID User Tensor DataType DataFormat OrigShape NativeShape | ...
+    size_t shape_idx = 0;
+    for (size_t k = 3; k + 1 < toks.size(); ++k) {
+        if (!toks[k].empty() && toks[k][0] == '(' &&
+            !toks[k + 1].empty() && toks[k + 1][0] == '(') {
+            shape_idx = k;
+            break;
+        }
+    }
+    if (shape_idx < 5) return false;
+
+    f.id = atoi(toks[0].c_str());
+    f.user = toks[1];
+    std::string tensor;
+    for (size_t k = 2; k + 2 < shape_idx; ++k) {
+        if (!tensor.empty()) tensor += ' ';
+        tensor += toks[k];
+    }
+    if (tensor.empty()) tensor = toks[2];
+    f.tensor = tensor;
+    return parse_shape_token(toks[shape_idx], f.shape);
+}
+
+bool parse_const_row(const std::string &line, const_t &c)
+{
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && isspace((unsigned char)line[i])) i++;
+        if (i >= line.size()) break;
+        size_t b = i;
+        while (i < line.size() && !isspace((unsigned char)line[i])) i++;
+        toks.push_back(line.substr(b, i - b));
+    }
+    if (toks.size() < 5 || !is_uint(toks[0])) return false;
+
+    // ID User Tensor DataType OrigShape | ...
+    size_t shape_idx = 0;
+    for (size_t k = 3; k < toks.size(); ++k) {
+        if (!toks[k].empty() && toks[k][0] == '(') {
+            shape_idx = k;
+            break;
+        }
+    }
+    if (shape_idx < 4) return false;
+
+    c.id = atoi(toks[0].c_str());
+    c.user = toks[1];
+    c.dtype = toks[shape_idx - 1];
+    std::string tensor;
+    for (size_t k = 2; k + 1 < shape_idx; ++k) {
+        if (!tensor.empty()) tensor += ' ';
+        tensor += toks[k];
+    }
+    if (tensor.empty()) tensor = toks[2];
+    c.tensor = tensor;
+    return parse_shape_token(toks[shape_idx], c.shape);
+}
+
+std::string lower_ascii(std::string s)
+{
+    for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+    return s;
+}
+
+// 统一分隔符为 '/' 并转小写："/model.22/cv3.0" -> "/model/22/cv3/0"
+std::string norm_path(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('/');
+    bool prev_slash = true;
+    for (char ch : s) {
+        ch = (char)tolower((unsigned char)ch);
+        if (ch == '.' || ch == '/') {
+            if (!prev_slash) { out.push_back('/'); prev_slash = true; }
+        } else {
+            out.push_back(ch);
+            prev_slash = false;
+        }
+    }
+    if (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
+
+// 去掉末尾的 (_tileN)?(_iN)?（模拟一个正则替换周期）
+std::string strip_one_codegen_suffix(const std::string &in)
+{
+    std::string s = in;
+    // 末尾 _i<digits>
+    size_t p_i = std::string::npos;
+    {
+        size_t p = s.rfind("_i");
+        if (p != std::string::npos && p + 2 < s.size()) {
+            bool digits = true;
+            for (size_t k = p + 2; k < s.size(); ++k)
+                if (!isdigit((unsigned char)s[k])) { digits = false; break; }
+            if (digits) p_i = p;
+        }
+    }
+    if (p_i != std::string::npos) {
+        // 看 _i 前面是不是 _tile<digits>
+        std::string prefix = s.substr(0, p_i);
+        size_t p_t = prefix.rfind("_tile");
+        if (p_t != std::string::npos && p_t + 5 < prefix.size()) {
+            bool digits = true;
+            for (size_t k = p_t + 5; k < prefix.size(); ++k)
+                if (!isdigit((unsigned char)prefix[k])) { digits = false; break; }
+            if (digits) return prefix.substr(0, p_t);
+        }
+        return prefix;
+    }
+    // 末尾 _tile<digits>
+    {
+        size_t p = s.rfind("_tile");
+        if (p != std::string::npos && p + 5 < s.size()) {
+            bool digits = true;
+            for (size_t k = p + 5; k < s.size(); ++k)
+                if (!isdigit((unsigned char)s[k])) { digits = false; break; }
+            if (digits) return s.substr(0, p);
+        }
+    }
+    return s;
+}
+
+std::vector<std::string> weight_merge_variants(const std::string &tensor)
+{
+    std::string base = tensor;
+    for (const char *suf : {".weight", ".bias"}) {
+        size_t n = strlen(suf);
+        if (base.size() > n && base.compare(base.size() - n, n, suf) == 0) {
+            base.resize(base.size() - n);
+            break;
+        }
+    }
+
+    std::vector<std::string> out;
+    auto add = [&](const std::string &x) {
+        if (x.empty()) return;
+        if (std::find(out.begin(), out.end(), x) == out.end()) out.push_back(x);
+    };
+
+    add(base);
+    std::string cur = base;
+    for (int it = 0; it < 4; ++it) {
+        std::string nxt = strip_one_codegen_suffix(cur);
+        if (nxt == cur) break;
+        cur = nxt;
+        add(cur);
+    }
+
+    // 对每个变体再尝试去掉末尾的 [_./]conv（小写，和 codegen 的 "_conv_i1" 对齐）
+    size_t n = out.size();
+    for (size_t i = 0; i < n; ++i) {
+        const std::string &x = out[i];
+        if (x.size() > 5) {
+            std::string tail = x.substr(x.size() - 5);
+            if (tail == "_conv" || tail == ".conv" || tail == "/conv")
+                add(x.substr(0, x.size() - 5));
+        }
+    }
+    return out;
+}
+
+bool boundary_contains(const std::string &hay, const std::string &needle)
+{
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        bool left_ok = (pos == 0 || hay[pos - 1] == '/');
+        size_t end = pos + needle.size();
+        bool right_ok = (end >= hay.size() || hay[end] == '/' || hay[end] == '_');
+        if (left_ok && right_ok) return true;
+        ++pos;
+    }
+    return false;
+}
+
+const feat_t *infer_output_shape(const const_t &c, long long out_c,
+                                 const std::vector<feat_t> &feats,
+                                 const std::vector<std::string> &norm_feats,
+                                 std::string *how = nullptr)
+{
+    if (how) *how = "none";
+
+    // 权重的各种名字变体 -> 路径后缀（只接受 >=2 段，避免把 "conv" 这种通用词乱匹配）
+    std::map<std::string, int> suffix_score;
+    for (const std::string &base : weight_merge_variants(c.tensor)) {
+        std::string nb = norm_path(base);
+        std::vector<std::string> toks;
+        size_t b = 0;
+        while (b < nb.size()) {
+            while (b < nb.size() && nb[b] == '/') b++;
+            if (b >= nb.size()) break;
+            size_t e = nb.find('/', b);
+            toks.push_back(nb.substr(b, e == std::string::npos ? std::string::npos : e - b));
+            if (e == std::string::npos) break;
+            b = e + 1;
+        }
+        for (size_t L = toks.size(); L >= 2; --L) {
+            std::string suf;
+            for (size_t k = toks.size() - L; k < toks.size(); ++k) {
+                if (!suf.empty()) suf += '/';
+                suf += toks[k];
+            }
+            auto it = suffix_score.find(suf);
+            if (it == suffix_score.end() || it->second < (int)L)
+                suffix_score[suf] = (int)L;
+        }
+    }
+
+    const feat_t *best_f = nullptr;
+    int best_score = 0;
+    int best_id = 0;
+    bool best_after = false;
+    if (!suffix_score.empty()) {
+        for (size_t fi = 0; fi < feats.size(); ++fi) {
+            const feat_t &f = feats[fi];
+            if (f.shape.size() != 4 || f.shape[1] != out_c) continue;
+            int sc = 0;
+            for (const auto &kv : suffix_score) {
+                if (kv.second > sc && boundary_contains(norm_feats[fi], kv.first))
+                    sc = kv.second;
+            }
+            if (sc < 2) continue;
+            const int dist = std::abs(f.id - (c.id + 1));
+            const bool after = (f.id >= c.id);
+            bool better = false;
+            if (sc > best_score) better = true;
+            else if (sc == best_score) {
+                if (!best_f) better = true;
+                else if ((after && !best_after) ||
+                         (after == best_after && dist < std::abs(best_id - (c.id + 1))))
+                    better = true;
+            }
+            if (better) {
+                best_score = sc;
+                best_f = &f;
+                best_id = f.id;
+                best_after = after;
+            }
+        }
+    }
+    if (best_f) {
+        if (how) *how = "name";
+        return best_f;
+    }
+
+    // 回退 1：下一层的输入张量（顺序融合层常见，如 ConvAdd 的输出名不带模块路径）
+    for (const feat_t &f : feats) {
+        if (f.shape.size() == 4 && f.shape[1] == out_c && f.id == c.id + 1) {
+            if (how) *how = "next";
+            return &f;
+        }
+    }
+
+    // 回退 2：向后找通道一致、空间尺寸可整除输入尺寸的最近特征
+    const std::vector<long long> *inp = nullptr;
+    for (const feat_t &f : feats) {
+        if (f.id == c.id && f.shape.size() == 4) { inp = &f.shape; break; }
+    }
+    for (const feat_t &f : feats) {
+        if (f.id <= c.id || f.shape.size() != 4 || f.shape[1] != out_c) continue;
+        if (inp && inp->at(2) > 0 && inp->at(3) > 0 && f.shape[2] > 0 && f.shape[3] > 0) {
+            if (f.shape[2] > inp->at(2) || f.shape[3] > inp->at(3)) continue;
+            if (inp->at(2) % f.shape[2] != 0 || inp->at(3) % f.shape[3] != 0) continue;
+        } else if (inp) {
+            continue;
+        }
+        if (how) *how = "near";
+        return &f;
+    }
+    return nullptr;
+}
+
+void finalize_static_compute()
+{
+    if (g_consts.empty() || g_feats.empty()) return;
+
+    std::map<std::string, std::vector<long long>> bias_shapes;
+    for (const const_t &c : g_consts) {
+        if (c.shape.size() == 1 && c.tensor.find("bias") != std::string::npos) {
+            bias_shapes[std::to_string(c.id) + "|" + c.user].push_back(c.shape[0]);
+        }
+    }
+
+    std::vector<std::string> norm_feats;
+    norm_feats.reserve(g_feats.size());
+    for (const feat_t &f : g_feats) norm_feats.push_back(norm_path(f.tensor));
+
+    rkmodel::compute_info ci;
+    for (const const_t &c : g_consts) {
+        if (c.user.compare(0, 4, "Conv") != 0) continue;
+        if (c.shape.size() != 4) continue;
+        if (c.tensor.find("bias") != std::string::npos) continue;
+
+        long long out_c = 0;
+        auto bit = bias_shapes.find(std::to_string(c.id) + "|" + c.user);
+        if (bit != bias_shapes.end() && !bit->second.empty()) {
+            out_c = bit->second[0];
+        } else if (c.user.compare(0, 13, "ConvTranspose") == 0 && c.shape.size() > 1) {
+            out_c = c.shape[1];
+        } else {
+            out_c = c.shape[0];
+        }
+        if (out_c <= 0) continue;
+
+        const feat_t *of = infer_output_shape(c, out_c, g_feats, norm_feats);
+        if (!of) continue;
+
+        unsigned long long prod = 1;
+        bool ok = true;
+        for (long long d : c.shape) {
+            if (d <= 0) { ok = false; break; }
+            prod *= (unsigned long long)d;
+        }
+        if (!ok || of->shape.size() != 4) continue;
+
+        unsigned long long N = 0, H = 0, W = 0;
+        if (c.user.compare(0, 13, "ConvTranspose") == 0) {
+            const std::vector<long long> *inp = nullptr;
+            for (const feat_t &f : g_feats) {
+                if (f.id == c.id && f.shape.size() == 4) { inp = &f.shape; break; }
+            }
+            if (!inp) continue;
+            N = (unsigned long long)(*inp)[0];
+            H = (unsigned long long)(*inp)[2];
+            W = (unsigned long long)(*inp)[3];
+        } else {
+            N = (unsigned long long)of->shape[0];
+            H = (unsigned long long)of->shape[2];
+            W = (unsigned long long)of->shape[3];
+        }
+        if (!N || !H || !W) continue;
+
+        unsigned long long macs = prod * N * H * W;
+        ci.macs += macs;
+        ci.conv_layers++;
+        ci.macs_by_dtype[rkmodel::dtype_category(c.dtype)] += macs;
+    }
+
+    if (ci.conv_layers > 0) {
+        ci.ops = ci.macs * 2;
+        ci.valid = true;
+        ci.source = "runtime-static-tables";
+        g_model.compute = ci;
+    }
+}
+
+// ---------------- 逐层层表解析（--op-time，level 4） ----------------
 
 // "762676/921600/921600"
 bool parse_triple_u64(const std::string &s, unsigned long long &a,
@@ -235,15 +752,71 @@ bool parse_row(const std::string &line, row &r)
     return true;
 }
 
-enum { ST_IDLE, ST_HEADER, ST_ROWS };
+void parse_tuples(const std::string &s, std::vector<std::vector<long long>> &out)
+{
+    size_t p = 0;
+    while ((p = s.find('(', p)) != std::string::npos) {
+        size_t e = s.find(')', p);
+        if (e == std::string::npos) break;
+        std::vector<long long> sh;
+        if (parse_shape_token(s.substr(p, e - p + 1), sh)) out.push_back(sh);
+        p = e + 1;
+    }
+}
+
+// 从层表一行算卷积 MACs：权重形状乘积 × 输出空间点数；ConvTranspose 用输入空间点数
+bool row_macs(const row &r, uint64_t &macs)
+{
+    if (r.op.compare(0, 4, "Conv") != 0) return false;
+    std::vector<std::vector<long long>> ins, outs;
+    parse_tuples(r.in_shape, ins);
+    parse_tuples(r.out_shape, outs);
+    if (ins.size() < 2 || ins[1].size() != 4) return false;
+    if (outs.empty() || outs[0].size() != 4) return false;
+
+    uint64_t prod = 1;
+    for (long long d : ins[1]) {
+        if (d <= 0) return false;
+        prod *= (uint64_t)d;
+    }
+    uint64_t N = 0, H = 0, W = 0;
+    if (r.op == "ConvTranspose") {
+        if (ins[0].size() != 4) return false;
+        N = (uint64_t)ins[0][0];
+        H = (uint64_t)ins[0][2];
+        W = (uint64_t)ins[0][3];
+    } else {
+        N = (uint64_t)outs[0][0];
+        H = (uint64_t)outs[0][2];
+        W = (uint64_t)outs[0][3];
+    }
+    if (!N || !H || !W) return false;
+    macs = prod * N * H * W;
+    return true;
+}
+
+enum {
+    ST_IDLE,
+    ST_LAYER_HEADER,
+    ST_LAYER_ROWS,
+    ST_FEAT_HEADER,
+    ST_FEAT_ROWS,
+    ST_CONST_HEADER,
+    ST_CONST_ROWS,
+};
 
 struct frame_state {
     int    frame = 0;
     double ts_ns = 0;
     double sum_us = 0;
     long   sum_rw = 0;
+    uint64_t macs = 0;
+    std::map<std::string, uint64_t> macs_by_dtype;
+    long   conv_layers = 0;
     std::vector<row> rows;
 };
+
+bool g_layer_compute_set = false;
 
 // 把一条层数据排成官方那种定宽行
 void format_layer_row(char *out, size_t n, const row &r)
@@ -291,6 +864,20 @@ void end_frame(frame_state &fs)
 {
     if (fs.rows.empty()) return;
 
+    if (fs.macs > 0 && !g_layer_compute_set) {
+        rkmodel::compute_info ci;
+        ci.macs = fs.macs;
+        ci.ops = ci.macs * 2;
+        ci.conv_layers = fs.conv_layers;
+        ci.macs_by_dtype = fs.macs_by_dtype;
+        ci.valid = (ci.conv_layers > 0);
+        ci.source = "runtime-layer-table";
+        if (ci.valid) {
+            g_model.compute = ci;
+            g_layer_compute_set = true;
+        }
+    }
+
     frame_agg fa;
     fa.frame      = fs.frame;
     fa.ops        = (int)fs.rows.size();
@@ -331,10 +918,20 @@ void on_row(const std::string &line, frame_state &fs)
         fs.ts_ns = mono_ns();
         fs.sum_us = 0;
         fs.sum_rw = 0;
+        fs.macs = 0;
+        fs.macs_by_dtype.clear();
+        fs.conv_layers = 0;
     }
     fs.rows.push_back(r);
     fs.sum_us += r.time_us;
     fs.sum_rw += r.rw_kb;
+
+    uint64_t rm = 0;
+    if (row_macs(r, rm)) {
+        fs.macs += rm;
+        fs.macs_by_dtype[rkmodel::dtype_category(r.dtype)] += rm;
+        fs.conv_layers++;
+    }
 
     if (g_folded) {
         char val[32];
@@ -356,32 +953,87 @@ void feed(const std::string &raw, int &st, frame_state &fs)
 {
     const std::string line = strip_prefix(raw);
 
-    if (st == ST_IDLE) {
-        if (line.find("Network Layer Information Table") != std::string::npos) {
-            fs = frame_state{};
-            st = ST_HEADER;
-        }
+    // 内存分配 / 释放日志（任意状态下都可能出现）
+    if (starts_with(line, "allocated memory, name: ")) {
+        note_alloc(true, line);
+    } else if (starts_with(line, "free memory, name: ")) {
+        note_alloc(false, line);
+    } else if (line.find("Total Internal Memory Size:") != std::string::npos) {
+        note_total_kb(line, "Total Internal Memory Size:", g_internal_kb);
+    } else if (line.find("Total Weight Memory Size:") != std::string::npos) {
+        note_total_kb(line, "Total Weight Memory Size:", g_weight_kb);
+    }
+
+    if (line.find("Network Layer Information Table") != std::string::npos) {
+        fs = frame_state{};
+        st = ST_LAYER_HEADER;
         return;
     }
-    if (st == ST_HEADER) {
+    if (line.find("Feature Tensor Information Table") != std::string::npos) {
+        g_feats.clear();
+        st = ST_FEAT_HEADER;
+        return;
+    }
+    if (line.find("Const Tensor Information Table") != std::string::npos) {
+        g_consts.clear();
+        st = ST_CONST_HEADER;
+        return;
+    }
+
+    switch (st) {
+    case ST_IDLE:
+        return;
+    case ST_LAYER_HEADER:
         if (!line.empty() && isdigit((unsigned char)line[0])) {
-            st = ST_ROWS;
+            st = ST_LAYER_ROWS;
             on_row(line, fs);
         }
         return;
-    }
-    // ST_ROWS
-    if (!line.empty() && isdigit((unsigned char)line[0])) {
-        on_row(line, fs);
+    case ST_LAYER_ROWS:
+        if (!line.empty() && isdigit((unsigned char)line[0])) {
+            on_row(line, fs);
+            return;
+        }
+        if (is_sep_line(line)) {          // 表尾的分隔线
+            end_frame(fs);
+            fs = frame_state{};
+            st = ST_IDLE;
+        }
+        return;
+    case ST_FEAT_HEADER:
+        if (!line.empty() && isdigit((unsigned char)line[0])) {
+            feat_t f;
+            if (parse_feat_row(line, f)) g_feats.push_back(f);
+            st = ST_FEAT_ROWS;
+        }
+        return;
+    case ST_FEAT_ROWS:
+        if (!line.empty() && isdigit((unsigned char)line[0])) {
+            feat_t f;
+            if (parse_feat_row(line, f)) g_feats.push_back(f);
+            return;
+        }
+        if (is_sep_line(line)) st = ST_IDLE;
+        return;
+    case ST_CONST_HEADER:
+        if (!line.empty() && isdigit((unsigned char)line[0])) {
+            const_t c;
+            if (parse_const_row(line, c)) g_consts.push_back(c);
+            st = ST_CONST_ROWS;
+        }
+        return;
+    case ST_CONST_ROWS:
+        if (!line.empty() && isdigit((unsigned char)line[0])) {
+            const_t c;
+            if (parse_const_row(line, c)) g_consts.push_back(c);
+            return;
+        }
+        if (is_sep_line(line)) {
+            finalize_static_compute();
+            st = ST_IDLE;
+        }
         return;
     }
-    if (is_sep_line(line)) {          // 表尾的分隔线
-        end_frame(fs);
-        fs = frame_state{};
-        st = ST_IDLE;
-        return;
-    }
-    // 其它行（比如 rkperf 自己的告警）忽略，不打断当前表
 }
 
 void reader_main()
@@ -426,17 +1078,115 @@ void reader_main()
     end_frame(fs);                     // 最后一帧可能没有表尾分隔线
 }
 
+std::string fmt_bytes(uint64_t b)
+{
+    char buf[64];
+    if (b >= 1024ULL * 1024ULL * 1024ULL)
+        snprintf(buf, sizeof(buf), "%.2f GiB", (double)b / 1073741824.0);
+    else if (b >= 1024ULL * 1024ULL)
+        snprintf(buf, sizeof(buf), "%.2f MiB", (double)b / 1048576.0);
+    else if (b >= 1024ULL)
+        snprintf(buf, sizeof(buf), "%.1f KiB", (double)b / 1024.0);
+    else
+        snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)b);
+    return buf;
+}
+
+std::string compute_summary_text(const rkmodel::compute_info &c)
+{
+    char buf[512];
+    const std::string keys = rkmodel::join_dtype_keys(c.macs_by_dtype);
+    bool any_float = false, any_int = false;
+    for (const auto &kv : c.macs_by_dtype) {
+        if (kv.second == 0) continue;
+        if (rkmodel::is_float_dtype(kv.first)) any_float = true;
+        else any_int = true;
+    }
+    const double gmacs = (double)c.macs / 1e9;
+    const double gops = (double)c.ops / 1e9;
+    if (any_float && !any_int)
+        snprintf(buf, sizeof(buf), "%.3f GFLOPs (%s, %.3f GMACs, %ld conv layers)",
+                 gops, keys.c_str(), gmacs, c.conv_layers);
+    else if (any_int && !any_float)
+        snprintf(buf, sizeof(buf), "%.3f GOPS (%s, %.3f GMACs, %ld conv layers)",
+                 gops, keys.c_str(), gmacs, c.conv_layers);
+    else
+        snprintf(buf, sizeof(buf), "%.3f GOPS/FLOPs (%s, %.3f GMACs, %ld conv layers)",
+                 gops, keys.c_str(), gmacs, c.conv_layers);
+    return buf;
+}
+
+std::string compute_breakdown_text(const rkmodel::compute_info &c)
+{
+    std::string out;
+    for (const auto &kv : c.macs_by_dtype) {
+        if (kv.second == 0) continue;
+        if (!out.empty()) out += ", ";
+        char buf[128];
+        const bool flt = rkmodel::is_float_dtype(kv.first);
+        snprintf(buf, sizeof(buf), "%s %.3f %s", kv.first.c_str(),
+                 (double)kv.second * 2.0 / 1e9, flt ? "GFLOPs" : "GOPS");
+        out += buf;
+    }
+    return out;
+}
+
+void write_report_model_section(FILE *f)
+{
+    const auto &m = g_model.memory;
+    const auto &c = g_model.compute;
+    if (!m.valid && !c.valid) return;
+
+    fprintf(f, "%s", kRule);
+    fprintf(f, "      Model Memory & Compute\n");
+    fprintf(f, "%s", kRule);
+    if (m.valid) {
+        fprintf(f, "Model Weight Memory:   %s (%llu B)\n",
+                fmt_bytes(m.weight_bytes).c_str(), (unsigned long long)m.weight_bytes);
+        fprintf(f, "Model Internal Memory: %s (%llu B)\n",
+                fmt_bytes(m.internal_bytes).c_str(), (unsigned long long)m.internal_bytes);
+        fprintf(f, "Model Other Memory:    %s (%llu B)\n",
+                fmt_bytes(m.other_bytes).c_str(), (unsigned long long)m.other_bytes);
+        fprintf(f, "Model Total Memory:    %s (%llu B)\n",
+                fmt_bytes(m.total_bytes).c_str(), (unsigned long long)m.total_bytes);
+    }
+    if (c.valid) {
+        fprintf(f, "Model Compute:         %s\n", compute_summary_text(c).c_str());
+        std::string br = compute_breakdown_text(c);
+        if (!br.empty()) fprintf(f, "Model Compute Detail:  %s (2 ops/MAC, source=%s)\n",
+                                 br.c_str(), c.source.c_str());
+    }
+    fprintf(f, "%s", kRule);
+}
+
+void finalize_memory()
+{
+    auto &m = g_model.memory;
+    m.weight_bytes = (uint64_t)llround(g_weight_kb * 1024.0);
+    m.internal_bytes = (uint64_t)llround(g_internal_kb * 1024.0);
+    m.total_bytes = g_peak_bytes;
+    if (m.total_bytes == 0 && (m.weight_bytes || m.internal_bytes))
+        m.total_bytes = m.weight_bytes + m.internal_bytes;
+    if (m.total_bytes > m.weight_bytes + m.internal_bytes)
+        m.other_bytes = m.total_bytes - m.weight_bytes - m.internal_bytes;
+    else
+        m.other_bytes = 0;
+    m.buffers = g_peak_by_name;
+    m.valid = (m.weight_bytes > 0 || m.internal_bytes > 0 || m.total_bytes > 0);
+}
+
 }  // namespace
 
 namespace rkoplog {
 
-bool setup(const std::string &report_path)
+bool setup(const std::string &report_path, bool op_time)
 {
     if (g_wfd >= 0) return true;
+    g_op_time = op_time;
 
     int fds[2];
     if (pipe(fds) != 0) {
-        rklog::warn(std::string("op-time: pipe() failed: ") + strerror(errno));
+        rklog::warn(std::string("runtime-log: pipe() failed: ") + strerror(errno));
         return false;
     }
     // 读端 close-on-exec；写端要跟着 exec 走（清掉 CLOEXEC）
@@ -445,32 +1195,36 @@ bool setup(const std::string &report_path)
     g_rfd = fds[0];
     g_wfd = fds[1];
 
-    g_report = fopen(report_path.c_str(), "w");
-    if (!g_report) {
-        rklog::warn("op-time: open " + report_path + " failed: " + strerror(errno));
-        close(g_rfd);
-        close(g_wfd);
-        g_rfd = g_wfd = -1;
-        return false;
-    }
-    g_report_path = report_path;
-    {
-        // ops_report.txt -> ops_folded.txt
-        size_t dot = report_path.rfind('.');
-        g_folded_path = (dot == std::string::npos)
-                            ? report_path + "_folded.txt"
-                            : report_path.substr(0, dot) + "_folded.txt";
-    }
+    if (op_time) {
+        g_report = fopen(report_path.c_str(), "w");
+        if (!g_report) {
+            rklog::warn("op-time: open " + report_path + " failed: " + strerror(errno));
+            // 逐层报表打不开是致命降级；默认模式没报表文件，共用同一套管道。
+            close(g_rfd);
+            close(g_wfd);
+            g_rfd = g_wfd = -1;
+            return false;
+        }
+        g_report_path = report_path;
+        {
+            // ops_report.txt -> ops_report_folded.txt
+            size_t dot = report_path.rfind('.');
+            g_folded_path = (dot == std::string::npos)
+                                ? report_path + "_folded.txt"
+                                : report_path.substr(0, dot) + "_folded.txt";
+        }
 
-    g_folded = fopen(g_folded_path.c_str(), "w");
-    if (!g_folded)
-        rklog::warn("op-time: open " + g_folded_path + " failed: " + strerror(errno));
+        g_folded = fopen(g_folded_path.c_str(), "w");
+        if (!g_folded)
+            rklog::warn("op-time: open " + g_folded_path + " failed: " + strerror(errno));
 
-    fprintf(g_report,
-            "# rkperf --op-time 逐层算子耗时\n"
-            "# 数据来源：librknnrt 在 RKNN_LOG_LEVEL=4 时打印的 "
-            "Network Layer Information Table（每个 rknn_run 一张）\n\n");
-    fflush(g_report);
+        fprintf(g_report,
+                "# rkperf --op-time 逐层算子耗时\n"
+                "# 数据来源：librknnrt 在 RKNN_LOG_LEVEL=4 时打印的 "
+                "Network Layer Information Table（每个 rknn_run 一张）\n\n");
+        fflush(g_report);
+    }
+    g_configured = true;
     return true;
 }
 
@@ -488,106 +1242,168 @@ void start()
 
 void finish()
 {
-    if (g_rfd < 0) return;
-
-    // 先等读线程把管道里剩下的数据读完（子进程退出后写端就关了，EOF 很快到）。
-    // 万一有孙进程攥着 stdout 不放，最多等 2 秒就强制收工。
-    for (int i = 0; i < 200 && !g_eof.load(); ++i) {
-        struct timespec ts = {0, 10L * 1000 * 1000};
-        nanosleep(&ts, nullptr);
+    if (!g_configured)
+        return;
+    if (g_rfd < 0 && !g_report && !g_folded) {
+        finalize_memory();
+        return;
     }
-    g_stop.store(true);
-    if (g_reader.joinable()) g_reader.join();
+
+    if (g_reader.joinable()) {
+        // 先等读线程把管道里剩下的数据读完（子进程退出后写端就关了，EOF 很快到）。
+        // 万一有孙进程攥着 stdout 不放，最多等 2 秒就强制收工。
+        for (int i = 0; i < 200 && !g_eof.load(); ++i) {
+            struct timespec ts = {0, 10L * 1000 * 1000};
+            nanosleep(&ts, nullptr);
+        }
+        g_stop.store(true);
+        g_reader.join();
+    } else {
+        // 读线程还没起来（比如 attach 失败/子进程没放行）：直接关掉两端
+        if (g_wfd >= 0) {
+            close(g_wfd);
+            g_wfd = -1;
+        }
+    }
 
     if (g_rfd >= 0) {
         close(g_rfd);
         g_rfd = -1;
     }
 
-    const long frames = g_frames.load();
-    if (frames == 0) {
-        if (g_report) {
-        fprintf(g_report, "没有捕获到层表（RKNN_LOG_LEVEL 未生效？模型没跑？）\n");
-        fclose(g_report);
-        g_report = nullptr;
-    }
-    if (g_folded) {
-        fclose(g_folded);
-        g_folded = nullptr;
-    }
-        rklog::warn("op-time: 没有捕获到层表（RKNN_LOG_LEVEL 未生效？模型没跑？）");
-        return;
-    }
+    finalize_memory();
+    if (g_model.compute.valid && g_model.compute.ops == 0)
+        g_model.compute.ops = g_model.compute.macs * 2;
 
-    double sum = 0, mn = 1e18, mx = 0;
-    for (const auto &fa : g_frame_sums) {
-        sum += fa.elapsed_us;
-        mn = std::min(mn, fa.elapsed_us);
-        mx = std::max(mx, fa.elapsed_us);
-    }
-    std::vector<double> sorted;
-    for (const auto &fa : g_frame_sums) sorted.push_back(fa.elapsed_us);
-    std::sort(sorted.begin(), sorted.end());
-    const double med = sorted.empty() ? 0 : sorted[sorted.size() / 2];
-
-    char line[512];
-    rklog::info("op-time: " + std::to_string(frames) + " 帧, " +
-                std::to_string(g_ops.size()) + " 种算子");
-    snprintf(line, sizeof(line),
-             "op-time: 每帧层耗时合计 中位 %.1f us, 最小 %.1f, 最大 %.1f", med, mn, mx);
-    rklog::info(line);
-
-    // 按总耗时排序
-    std::vector<std::pair<std::string, op_agg>> rank(g_ops.begin(), g_ops.end());
-    std::sort(rank.begin(), rank.end(), [](const auto &a, const auto &b) {
-        return a.second.total_us > b.second.total_us;
-    });
-
-    double grand = 0;
-    for (const auto &kv : rank) grand += kv.second.total_us;
-
-    if (g_report) {
-        fprintf(g_report, "%s", kRule);
-        fprintf(g_report, "      Operator Time Consuming Ranking (%ld frames)\n", frames);
-        fprintf(g_report, "%s", kRule);
-        fprintf(g_report, "%-18s %-12s %-13s %-13s %-13s %-14s %s\n",
-                "OpType", "CallNumber", "CPUTime(us)", "GPUTime(us)",
-                "NPUTime(us)", "TotalTime(us)", "TimeRatio(%)");
-        fprintf(g_report, "%s", kRule);
-        double tc = 0, tg = 0, tn = 0, tt = 0;
-        for (const auto &kv : rank) {
-            const op_agg &a = kv.second;
-            double ratio = grand > 0 ? a.total_us * 100.0 / grand : 0;
-            fprintf(g_report, "%-18s %-12ld %-13.1f %-13.1f %-13.1f %-14.1f %.2f\n",
-                    kv.first.c_str(), a.calls, a.cpu_us, a.gpu_us, a.npu_us,
-                    a.total_us, ratio);
-            tc += a.cpu_us; tg += a.gpu_us; tn += a.npu_us; tt += a.total_us;
-        }
-        fprintf(g_report, "%s", kRule);
-        fprintf(g_report, "%-18s %-12s %-13.1f %-13.1f %-13.1f %-14.1f\n",
-                "Total", "", tc, tg, tn, tt);
-        fprintf(g_report, "%s", kRule);
-        fclose(g_report);
-        g_report = nullptr;
-    }
-    if (g_folded) {
-        fflush(g_folded);
-        fclose(g_folded);
-        g_folded = nullptr;
-    }
-
-    for (size_t i = 0; i < rank.size() && i < 8; ++i) {
-        const auto &kv = rank[i];
-        double ratio = grand > 0 ? kv.second.total_us * 100.0 / grand : 0;
+    // ---- 模型内存 / 算力写进主日志 ----
+    const auto &m = g_model.memory;
+    if (m.valid) {
+        char line[512];
         snprintf(line, sizeof(line),
-                 "op-time top%zu: %-14s calls=%-5ld %9.1f us  %5.1f%%  (cpu %.1f / npu %.1f)",
-                 i + 1, kv.first.c_str(), kv.second.calls, kv.second.total_us, ratio,
-                 kv.second.cpu_us, kv.second.npu_us);
+                 "model memory: total %s (%llu B) = weight %s + internal %s + other %s",
+                 fmt_bytes(m.total_bytes).c_str(), (unsigned long long)m.total_bytes,
+                 fmt_bytes(m.weight_bytes).c_str(), fmt_bytes(m.internal_bytes).c_str(),
+                 fmt_bytes(m.other_bytes).c_str());
         rklog::info(line);
+        if (!m.buffers.empty()) {
+            std::vector<std::pair<std::string, uint64_t>> bs(m.buffers.begin(), m.buffers.end());
+            std::sort(bs.begin(), bs.end(), [](const auto &a, const auto &b) {
+                return a.second > b.second;
+            });
+            std::string detail = "model memory buffers:";
+            for (const auto &kv : bs) {
+                detail += " " + kv.first + "=" + fmt_bytes(kv.second);
+            }
+            rklog::info(detail);
+        }
+    } else {
+        rklog::warn("model memory: 未在 runtime 日志中捕获到模型内存信息"
+                    "（目标未加载 RKNN 模型、RKNN_LOG_LEVEL 被覆盖，或关闭了采集）");
     }
-    rklog::info("op-time: 明细 " + g_report_path);
-    rklog::info("op-time: 火焰图数据 " + g_folded_path +
-                "（flamegraph.pl 或 tools/flamegen.py 可直接转 SVG）");
+    const auto &c = g_model.compute;
+    if (c.valid) {
+        rklog::info("model compute: " + compute_summary_text(c) +
+                    " [source=" + c.source + ", 2 ops/MAC]");
+        std::string br = compute_breakdown_text(c);
+        if (!br.empty()) rklog::info("model compute detail: " + br);
+    } else {
+        rklog::warn("model compute: 未解析到卷积层权重/形状（模型可能不含 Conv 层）");
+    }
+
+    // ---- --op-time 的逐层报表与摘要 ----
+    if (g_op_time) {
+        const long frames = g_frames.load();
+        if (frames == 0) {
+            if (g_report) {
+                write_report_model_section(g_report);
+                fprintf(g_report, "没有捕获到层表（RKNN_LOG_LEVEL 未生效？模型没跑？）\n");
+                fclose(g_report);
+                g_report = nullptr;
+            }
+            if (g_folded) {
+                fclose(g_folded);
+                g_folded = nullptr;
+            }
+            rklog::warn("op-time: 没有捕获到层表（RKNN_LOG_LEVEL 未生效？模型没跑？）");
+            return;
+        }
+
+        double sum = 0, mn = 1e18, mx = 0;
+        for (const auto &fa : g_frame_sums) {
+            sum += fa.elapsed_us;
+            mn = std::min(mn, fa.elapsed_us);
+            mx = std::max(mx, fa.elapsed_us);
+        }
+        std::vector<double> sorted;
+        for (const auto &fa : g_frame_sums) sorted.push_back(fa.elapsed_us);
+        std::sort(sorted.begin(), sorted.end());
+        const double med = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+
+        char line[512];
+        rklog::info("op-time: " + std::to_string(frames) + " 帧, " +
+                    std::to_string(g_ops.size()) + " 种算子");
+        snprintf(line, sizeof(line),
+                 "op-time: 每帧层耗时合计 中位 %.1f us, 最小 %.1f, 最大 %.1f", med, mn, mx);
+        rklog::info(line);
+
+        // 按总耗时排序
+        std::vector<std::pair<std::string, op_agg>> rank(g_ops.begin(), g_ops.end());
+        std::sort(rank.begin(), rank.end(), [](const auto &a, const auto &b) {
+            return a.second.total_us > b.second.total_us;
+        });
+
+        double grand = 0;
+        for (const auto &kv : rank) grand += kv.second.total_us;
+
+        if (g_report) {
+            fprintf(g_report, "%s", kRule);
+            fprintf(g_report, "      Operator Time Consuming Ranking (%ld frames)\n", frames);
+            fprintf(g_report, "%s", kRule);
+            fprintf(g_report, "%-18s %-12s %-13s %-13s %-13s %-14s %s\n",
+                    "OpType", "CallNumber", "CPUTime(us)", "GPUTime(us)",
+                    "NPUTime(us)", "TotalTime(us)", "TimeRatio(%)");
+            fprintf(g_report, "%s", kRule);
+            double tc = 0, tg = 0, tn = 0, tt = 0;
+            for (const auto &kv : rank) {
+                const op_agg &a = kv.second;
+                double ratio = grand > 0 ? a.total_us * 100.0 / grand : 0;
+                fprintf(g_report, "%-18s %-12ld %-13.1f %-13.1f %-13.1f %-14.1f %.2f\n",
+                        kv.first.c_str(), a.calls, a.cpu_us, a.gpu_us, a.npu_us,
+                        a.total_us, ratio);
+                tc += a.cpu_us; tg += a.gpu_us; tn += a.npu_us; tt += a.total_us;
+            }
+            fprintf(g_report, "%s", kRule);
+            fprintf(g_report, "%-18s %-12s %-13.1f %-13.1f %-13.1f %-14.1f\n",
+                    "Total", "", tc, tg, tn, tt);
+            fprintf(g_report, "%s", kRule);
+            write_report_model_section(g_report);
+            fclose(g_report);
+            g_report = nullptr;
+        }
+        if (g_folded) {
+            fflush(g_folded);
+            fclose(g_folded);
+            g_folded = nullptr;
+        }
+
+        for (size_t i = 0; i < rank.size() && i < 8; ++i) {
+            const auto &kv = rank[i];
+            double ratio = grand > 0 ? kv.second.total_us * 100.0 / grand : 0;
+            snprintf(line, sizeof(line),
+                     "op-time top%zu: %-14s calls=%-5ld %9.1f us  %5.1f%%  (cpu %.1f / npu %.1f)",
+                     i + 1, kv.first.c_str(), kv.second.calls, kv.second.total_us, ratio,
+                     kv.second.cpu_us, kv.second.npu_us);
+            rklog::info(line);
+        }
+        rklog::info("op-time: 明细 " + g_report_path);
+        rklog::info("op-time: 火焰图数据 " + g_folded_path +
+                    "（flamegraph.pl 或 tools/flamegen.py 可直接转 SVG）");
+    }
+}
+
+const rkmodel::info &model_info()
+{
+    return g_model;
 }
 
 }  // namespace rkoplog

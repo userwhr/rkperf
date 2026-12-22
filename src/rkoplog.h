@@ -3,23 +3,27 @@
 
 #include <string>
 
-// 逐层算子耗时采集（--op-time）
+#include "rkmodel.h"
+
+// 运行时日志采集（默认开启；--op-time 时额外产出逐层算子报表）
 //
-// 原理：librknnrt 在 RKNN_LOG_LEVEL>=4 时，每次 rknn_run 结束会把
-// "Network Layer Information Table" 打到 **stdout**，每层一行：
-//   ID  OpType  DataType  Target  InputShape  OutputShape
-//   Cycles(DDR/NPU/Total)  Time(us)  MacUsage  WorkLoad  RW(KB)  FullName
+// 原理：把子进程的 stdout 接到管道上，一边原样转发，一边解析 librknnrt 的日志：
+//   RKNN_LOG_LEVEL>=3（默认模式）:
+//     allocated memory / Total Weight Memory Size / Total Internal Memory Size
+//     -> 模型内存占用（口径同 rknn.eval_memory）
+//     Feature Tensor / Const Tensor Information Table
+//     -> 由卷积权重形状 + 输出特征形状计算 MACs / 2×MAC 算力
+//   RKNN_LOG_LEVEL>=4（--op-time）:
+//     额外解析每次 rknn_run 的 "Network Layer Information Table"
+//     -> ops_report.txt 逐层报表 + 火焰图数据，并用层表精确统计算力
 //
-// 做法：把子进程的 stdout 接到管道上，读线程一边原样转发到 rkperf 的 stdout，
-// 一边按状态机切出每张表，追加到纯文本报表 ops_report.txt：
-// 每帧一张层表 + 该帧合计，末尾一张跨帧的 Operator Time Consuming Ranking。
-//
-// 副作用（必须告诉用户）：开了这个模式，runtime 会按层提交，ioctl 从 63 次/帧
-// 变成 117 次/帧，run 时间会涨 8~11%，而且 RKNN_LOG_LEVEL 本身有打印开销。
+// 默认模式只把日志级别提到 3：只在 init 阶段打表，不会像 level 4 那样每帧打层表，
+// 所以不会像 --op-time 那样把 run 时间抬高 8~11%。
 namespace rkoplog {
 
-// 建管道、打开报表。返回 false 表示不可用（子进程 stdout 保持原样）。
-bool setup(const std::string &report_path);
+// 建管道；op_time 为 true 时打开并写好 ops_report.txt / folded 文件。
+// 返回 false 表示管道/报表不可用（子进程 stdout 保持原样）。
+bool setup(const std::string &report_path, bool op_time);
 
 // 子进程 fork 之后、exec 之前调用：拿到要 dup2 到 STDOUT_FILENO 的 fd。
 int child_fd();
@@ -31,6 +35,9 @@ void start();
 void finish();
 
 bool enabled();
+
+// 解析到的模型内存/算力信息（finish() 之后读取）
+const rkmodel::info &model_info();
 
 }  // namespace rkoplog
 

@@ -341,13 +341,16 @@ int do_trace(char **child_argv, rkrun::outcome *out, const rktrace::options &opt
         setpgid(0, 0);
         raise(SIGSTOP);            /* 等父进程 attach 完 */
 
-        /* --op-time：让 runtime 打逐层表（RKNN_LOG_LEVEL>=4 才有），
-           并把 stdout 接到采集管道上。这两件事都只影响子进程。 */
-        if (op_time) {
+        /* 默认模式：level>=3 拿初始化内存日志与静态张量表（不逐帧打层表）；
+           --op-time：level>=4 额外拿每帧层表。
+           同时把 stdout 接到采集管道上（原样转发），都只影响子进程。 */
+        if (op_time || opt.model_info) {
             const char *lv = getenv("RKNN_LOG_LEVEL");
-            if (!lv || atoi(lv) < 4)
-                setenv("RKNN_LOG_LEVEL", "4", 1);
-            disable_child_tcache();
+            const int need = op_time ? 4 : 3;
+            if (!lv || atoi(lv) < need)
+                setenv("RKNN_LOG_LEVEL", op_time ? "4" : "3", 1);
+            if (op_time)
+                disable_child_tcache();
             int w = rkoplog::child_fd();
             if (w >= 0) {
                 dup2(w, STDOUT_FILENO);
@@ -365,7 +368,7 @@ int do_trace(char **child_argv, rkrun::outcome *out, const rktrace::options &opt
     }
 
     /* 4b. 读线程先起来：子进程一放行就会打 init 期的日志，不能晚 */
-    if (op_time)
+    if (op_time || opt.model_info)
         rkoplog::start();
 
     /* 5. 每个库都挂探针（只挂子进程） */
@@ -402,7 +405,7 @@ int do_trace(char **child_argv, rkrun::outcome *out, const rktrace::options &opt
         rklog::error("attach uprobe failed on all targets");
         kill(child, SIGKILL);
         waitpid(child, nullptr, 0);
-        if (op_time) rkoplog::finish();
+        rkoplog::finish();
         return 1;
     }
 
@@ -516,8 +519,8 @@ int do_trace(char **child_argv, rkrun::outcome *out, const rktrace::options &opt
     for (auto *l : links) bpf_link__destroy(l);
     bpf_object__close(obj);
 
-    /* 12. 逐层算子耗时收尾（读线程要等子进程的 stdout 关掉） */
-    if (op_time) rkoplog::finish();
+    /* 12. 运行时日志收尾（读线程要等子进程的 stdout 关掉） */
+    rkoplog::finish();
     return 0;
 }
 

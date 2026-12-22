@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "rk_event.h"
+#include "rkmodel.h"
 #include "rkrun.h"
 
 // summary/ 目录 —— 一次采集的自描述，nxperf 的 summary/ 对应物。
@@ -45,6 +46,9 @@ void attach_child(int pid);
 
 // 探针挂完之后调用：把探针信息补进 config.json
 void set_probes(const std::vector<probe_info> &probes);
+
+// 运行时日志解析出的模型内存/算力信息（在 finish() 之前调用）
+void set_model(const rkmodel::info &info);
 
 // 采集期累积（轻量，只加锁做一次 push/加法）
 void note_event(const rk_event &e);

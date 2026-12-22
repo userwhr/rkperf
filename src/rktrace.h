@@ -14,6 +14,7 @@ namespace rktrace {
 
 struct options {
     bool        op_time = false;   // --op-time：抓逐层算子耗时
+    bool        model_info = false; // 接管 stdout 解析模型内存/算力（默认开启）
     std::string op_report;         // 逐层报表写到哪（纯文本）
 };
 

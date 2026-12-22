@@ -15,7 +15,8 @@
 //
 // 输出固定在每次新建的 /tmp/rkperf_<时间戳>/：
 //   rkperf.log  events.csv  npu.csv  ddr.csv  mem.csv  summary/
-//   开了 --op-time 还有：ops.csv  ops_summary.csv
+//   默认还会从 runtime 日志解析模型内存占用与 GOPs，写进 rkperf.log / summary
+//   开了 --op-time 还有：ops_report.txt  ops_report_folded.txt
 
 #include <cstdio>
 #include <cstdlib>
@@ -36,11 +37,15 @@ void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s [--op-time] <program> [args...]\n\n"
-            "  --op-time   打开 RKNN_LOG_LEVEL=4，采集每个 rknn 算子的耗时\n"
-            "              （ops_report.txt 报表 + ops_report_folded.txt 火焰图数据；\n"
-            "               会让提交粒度变细、run 时间 +8~11%%；\n"
-            "               子进程会关闭 glibc tcache 以规避 runtime 2.5.0 崩溃）\n"
-            "  -h, --help  显示这段帮助\n\n"
+            "  默认         从 librknnrt 日志解析模型内存占用（权重/内部/总 DMA）与\n"
+            "               卷积算力（INT8 OPs / FP16 FLOPs），写进 rkperf.log 和 summary/\n"
+            "               （RKNN_LOG_LEVEL>=3，仅初始化阶段打表，不影响推理耗时；\n"
+            "                设 RKPERF_NO_MODEL_INFO=1 可关闭）\n"
+            "  --op-time    打开 RKNN_LOG_LEVEL=4，采集每个 rknn 算子的耗时\n"
+            "               （ops_report.txt 报表 + ops_report_folded.txt 火焰图数据；\n"
+            "                会让提交粒度变细、run 时间 +8~11%%；\n"
+            "                子进程会关闭 glibc tcache 以规避 runtime 2.5.0 崩溃）\n"
+            "  -h, --help   显示这段帮助\n\n"
             "例: %s --op-time ./infer_demo model.rknn input.jpg\n",
             prog, prog);
 }
@@ -105,19 +110,33 @@ int main(int argc, char **argv)
     opt.op_time   = op_time;
     opt.op_report = dir + "/ops_report.txt";
 
-    if (op_time) {
-        if (rkoplog::setup(opt.op_report)) {
-            rklog::info("op-time: on -> " + opt.op_report);
-            rklog::info("op-time: RKNN_LOG_LEVEL=4（若原值更低），提交粒度会变细，"
-                        "run 时间预计 +8~11%");
-            const char *keep = getenv("RKPERF_OP_TIME_KEEP_TCACHE");
-            if (!keep || atoi(keep) == 0)
-                rklog::info("op-time: 子进程禁用 glibc tcache"
-                            "（librknnrt 2.5.0 层表路径崩溃 workaround）");
-        } else {
-            rklog::warn("op-time: 初始化失败，退回普通采集");
-            opt.op_time = false;
+    // 默认也接管 stdout 解析 runtime 日志里的模型内存/算力（可用环境变量关闭）
+    const char *no_mi_env = getenv("RKPERF_NO_MODEL_INFO");
+    const bool no_model_info = no_mi_env && no_mi_env[0] && atoi(no_mi_env) != 0;
+    if (!op_time && no_model_info) {
+        opt.model_info = false;
+        rklog::info("model-info: disabled (RKPERF_NO_MODEL_INFO)");
+    } else {
+        opt.model_info = rkoplog::setup(opt.op_report, op_time);
+        if (!opt.model_info) {
+            if (op_time) {
+                rklog::warn("op-time: 初始化失败，退回普通采集");
+                opt.op_time = false;
+            }
+            rklog::warn("model-info: runtime 日志采集初始化失败，跳过模型内存/算力");
         }
+    }
+
+    if (op_time) {
+        rklog::info("op-time: on -> " + opt.op_report);
+        rklog::info("op-time: RKNN_LOG_LEVEL=4（若原值更低），提交粒度会变细，"
+                    "run 时间预计 +8~11%");
+        const char *keep = getenv("RKPERF_OP_TIME_KEEP_TCACHE");
+        if (!keep || atoi(keep) == 0)
+            rklog::info("op-time: 子进程禁用 glibc tcache"
+                        "（librknnrt 2.5.0 层表路径崩溃 workaround）");
+    } else if (opt.model_info) {
+        rklog::info("model-info: on（RKNN_LOG_LEVEL=3，解析模型内存与卷积算力）");
     }
 
     rkrun::outcome oc;
@@ -125,6 +144,10 @@ int main(int argc, char **argv)
     oc.exit_reason = "not started";
 
     int rc = rktrace::run(child_argv, &oc, opt);
+
+    /* 收尾幂等：进程正常结束时 rktrace 里已经调过一次；异常提前返回时这里兜底 */
+    rkoplog::finish();
+    rksummary::set_model(rkoplog::model_info());
 
     if (oc.exit_reason == "not started" && rc != 0) {
         /* 没走到采集循环就退出了（找不到库 / 加载 BPF 失败），也给总览一个说法 */

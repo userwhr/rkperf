@@ -32,7 +32,7 @@
 
 namespace {
 
-const char *kVersion = "0.2.1";
+const char *kVersion = "0.3.0";
 const size_t kMaxDurSamples = 4000000;   // 约 32 MB，够一分钟高频率采集
 
 // ---------------- 小工具 ----------------
@@ -177,6 +177,47 @@ std::string p1(double v)
     return std::string(buf);
 }
 
+std::string human_bytes(uint64_t b)
+{
+    char buf[64];
+    if (b >= 1024ULL * 1024ULL * 1024ULL)
+        snprintf(buf, sizeof(buf), "%.2f GiB", (double)b / 1073741824.0);
+    else if (b >= 1024ULL * 1024ULL)
+        snprintf(buf, sizeof(buf), "%.2f MiB", (double)b / 1048576.0);
+    else if (b >= 1024ULL)
+        snprintf(buf, sizeof(buf), "%.1f KiB", (double)b / 1024.0);
+    else
+        snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)b);
+    return std::string(buf);
+}
+
+std::string model_dtype_label(const rkmodel::compute_info &c)
+{
+    return rkmodel::join_dtype_keys(c.macs_by_dtype);
+}
+
+std::string model_compute_value(const rkmodel::compute_info &c)
+{
+    char buf[256];
+    const std::string keys = model_dtype_label(c);
+    bool any_float = false, any_int = false;
+    for (const auto &kv : c.macs_by_dtype) {
+        if (kv.second == 0) continue;
+        if (rkmodel::is_float_dtype(kv.first)) any_float = true;
+        else any_int = true;
+    }
+    if (any_float && !any_int)
+        snprintf(buf, sizeof(buf), "%.3f GFLOPs (%s)",
+                 (double)c.ops / 1e9, keys.c_str());
+    else if (any_int && !any_float)
+        snprintf(buf, sizeof(buf), "%.3f GOPS (%s)",
+                 (double)c.ops / 1e9, keys.c_str());
+    else
+        snprintf(buf, sizeof(buf), "%.3f GOPS/FLOPs (%s)",
+                 (double)c.ops / 1e9, keys.c_str());
+    return std::string(buf);
+}
+
 // 线性插值分位数，p ∈ [0, 100]；输入必须已排序
 template <typename T>
 double pctl(const std::vector<T> &sorted, double p)
@@ -228,6 +269,7 @@ std::string g_started;
 std::string g_uname;         // uname -srm
 std::vector<std::string>  g_argv;
 std::vector<probe_info>   g_probes;
+rkmodel::info             g_model;
 int         g_child = -1;
 
 std::vector<uint64_t> g_dur;      // 每次 rknn_run 的耗时（ns）
@@ -425,6 +467,14 @@ void set_probes(const std::vector<probe_info> &probes)
     write_config();
 }
 
+void set_model(const rkmodel::info &info)
+{
+    if (!g_on)
+        return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_model = info;
+}
+
 void note_event(const rk_event &e)
 {
     if (!g_on)
@@ -504,6 +554,7 @@ void finish(const rkrun::outcome &o)
     uint64_t core_cnt[8], core_sum[8];
     bool truncated;
     std::vector<probe_info> probes;
+    rkmodel::info model;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         dur = g_dur;
@@ -517,6 +568,7 @@ void finish(const rkrun::outcome &o)
         for (int i = 0; i < 8; ++i) { core_cnt[i] = g_core_cnt[i]; core_sum[i] = g_core_sum[i]; }
         truncated = g_truncated;
         probes = g_probes;
+        model = g_model;
     }
 
     const std::vector<uint64_t> sdur = sorted_copy(dur);
@@ -660,6 +712,17 @@ void finish(const rkrun::outcome &o)
         md << "- NPU core" << c << "：均值 " << p1(ns[c].mean)
            << "，峰值 " << p1(ns[c].mx) << "\n";
     }
+    if (model.memory.valid) {
+        md << "- 模型内存：**" << human_bytes(model.memory.total_bytes) << "**"
+           << "（权重 " << human_bytes(model.memory.weight_bytes)
+           << " + 内部 " << human_bytes(model.memory.internal_bytes)
+           << " + 其他 " << human_bytes(model.memory.other_bytes) << "）";
+        if (model.compute.valid)
+            md << "；算力 **" << model_compute_value(model.compute) << "**";
+        md << "\n";
+    } else if (model.compute.valid) {
+        md << "- 模型算力：**" << model_compute_value(model.compute) << "**\n";
+    }
     md << "\n";
 
     md << "## 二、rknn_run 明细\n\n";
@@ -737,7 +800,52 @@ void finish(const rkrun::outcome &o)
            << " | " << mem.size() << " |\n\n";
     }
 
-    md << "## 六、产出文件\n\n";
+    md << "## 六、模型内存与算力\n\n";
+    md << "口径：内存来自 librknnrt 初始化日志的分配记录（与 `rknn.eval_memory` 一致："
+          "权重 / 内部特征 / 其他 DMA 缓冲 / 总 DMA 峰值）；"
+          "算力按卷积与转置卷积 `MACs × 2` 统计，INT8 模型记为 INT8 OPs，FP16 记为 FP16 FLOPs。\n\n";
+    if (!model.memory.valid && !model.compute.valid) {
+        md << "_无数据_——未在 runtime 日志中找到模型信息（目标未加载 RKNN 模型、"
+              "`RKNN_LOG_LEVEL` 被外部覆盖，或设置了 `RKPERF_NO_MODEL_INFO=1`）。\n\n";
+    }
+    if (model.memory.valid) {
+        md << "| 内存项 | 值 |\n|---|---|\n";
+        md << "| 权重内存（Weight） | " << human_bytes(model.memory.weight_bytes)
+           << "（" << model.memory.weight_bytes << " B） |\n";
+        md << "| 内部特征内存（Internal） | " << human_bytes(model.memory.internal_bytes)
+           << "（" << model.memory.internal_bytes << " B） |\n";
+        md << "| 其他（DMA / task / IO） | " << human_bytes(model.memory.other_bytes)
+           << "（" << model.memory.other_bytes << " B） |\n";
+        md << "| 总内存（DMA 分配峰值） | " << human_bytes(model.memory.total_bytes)
+           << "（" << model.memory.total_bytes << " B） |\n\n";
+        if (!model.memory.buffers.empty()) {
+            std::vector<std::pair<std::string, uint64_t>> bs(model.memory.buffers.begin(),
+                                                             model.memory.buffers.end());
+            std::sort(bs.begin(), bs.end(), [](const auto &a, const auto &b) {
+                return a.second > b.second;
+            });
+            md << "峰值时刻缓冲区明细：\n\n| 缓冲区 | 大小 | 字节 |\n|---|---|---|\n";
+            for (const auto &kv : bs) {
+                md << "| `" << kv.first << "` | " << human_bytes(kv.second)
+                   << " | " << kv.second << " |\n";
+            }
+            md << "\n";
+        }
+    }
+    if (model.compute.valid) {
+        md << "| 算力项 | 值 |\n|---|---|\n";
+        md << "| 卷积 MACs | " << f3((double)model.compute.macs / 1e9)
+           << " GMACs（" << model.compute.macs << "） |\n";
+        md << "| 算力（2×MAC） | " << model_compute_value(model.compute) << " |\n";
+        md << "| 统计层数 | " << model.compute.conv_layers
+           << " 个卷积 / 转置卷积层 |\n";
+        md << "| 数据类型 | " << model_dtype_label(model.compute) << " |\n";
+        md << "| 数据来源 | `" << model.compute.source << "` |\n\n";
+    } else if (model.memory.valid) {
+        md << "_算力无数据_——未找到可解析的卷积权重/特征形状表。\n\n";
+    }
+
+    md << "## 七、产出文件\n\n";
     md << "| 文件 | 内容 |\n|---|---|\n";
     md << "| `rkperf.log` | 可读日志（含每次调用的明细行） |\n";
     md << "| `events.csv` | 每次 `rknn_run` 一行 |\n";
@@ -812,7 +920,37 @@ void finish(const rkrun::outcome &o)
        << ", \"rss_first_kb\": " << rss_first
        << ", \"rss_last_kb\": " << rss_last
        << ", \"rss_peak_kb\": " << rss_peak
-       << ", \"threads_peak\": " << thr_peak << "}\n";
+       << ", \"threads_peak\": " << thr_peak << "},\n";
+
+    js << "  \"model\": {\n";
+    js << "    \"memory\": {\"valid\": " << (model.memory.valid ? "true" : "false")
+       << ", \"weight_bytes\": " << model.memory.weight_bytes
+       << ", \"internal_bytes\": " << model.memory.internal_bytes
+       << ", \"other_bytes\": " << model.memory.other_bytes
+       << ", \"total_bytes\": " << model.memory.total_bytes
+       << ", \"buffers\": {";
+    bool first_buf = true;
+    for (const auto &kv : model.memory.buffers) {
+        if (!first_buf) js << ", ";
+        first_buf = false;
+        js << "\"" << json_esc(kv.first) << "\": " << kv.second;
+    }
+    js << "}},\n";
+    js << "    \"compute\": {\"valid\": " << (model.compute.valid ? "true" : "false")
+       << ", \"conv_layers\": " << model.compute.conv_layers
+       << ", \"macs\": " << model.compute.macs
+       << ", \"ops\": " << model.compute.ops
+       << ", \"dtype\": \"" << json_esc(model_dtype_label(model.compute)) << "\""
+       << ", \"macs_by_dtype\": {";
+    bool first_dt = true;
+    for (const auto &kv : model.compute.macs_by_dtype) {
+        if (kv.second == 0) continue;
+        if (!first_dt) js << ", ";
+        first_dt = false;
+        js << "\"" << json_esc(kv.first) << "\": " << kv.second;
+    }
+    js << "}, \"source\": \"" << json_esc(model.compute.source) << "\"}\n";
+    js << "  }\n";
     js << "}\n";
 
     write_file(g_dir + "/stats.json", js.str());
